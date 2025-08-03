@@ -1,0 +1,218 @@
+# GitHub Actions CI/CD Pipeline
+# Most popular CI/CD tool for data pipelines
+
+name: Deploy Financial Data Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+  DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+
+jobs:
+  # 1. Code Quality & Testing (Most Popular Pattern)
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dependencies
+      run: |
+        pip install -r requirements.txt
+        pip install pytest flake8 black great-expectations
+    
+    - name: Code formatting check (Black - most popular)
+      run: black --check .
+    
+    - name: Linting (Flake8 - most popular)
+      run: flake8 airflow/ scripts/ --max-line-length=88 --ignore=E203,W503
+    
+    - name: Run unit tests (pytest - most popular)
+      run: pytest tests/ -v --cov=scripts --cov-report=xml
+    
+    - name: Data quality tests (Great Expectations)
+      run: |
+        cd tests/
+        python test_data_quality.py
+
+  # 2. Infrastructure Deployment (Terraform - Most Popular IaC)
+  infrastructure:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v2
+      with:
+        terraform_version: 1.6.0
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Terraform Init
+      run: |
+        cd terraform/
+        terraform init
+    
+    - name: Terraform Plan
+      run: |
+        cd terraform/
+        terraform plan -out=tfplan
+    
+    - name: Terraform Apply
+      run: |
+        cd terraform/
+        terraform apply tfplan
+
+  # 3. Deploy Airflow DAGs (Most Popular Pattern)
+  deploy-airflow:
+    needs: [test, infrastructure]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Deploy DAGs to Airflow
+      run: |
+        # Most popular pattern: sync DAGs to S3 for Airflow
+        aws s3 sync airflow/dags/ s3://${{ secrets.AIRFLOW_S3_BUCKET }}/dags/
+        aws s3 sync airflow/plugins/ s3://${{ secrets.AIRFLOW_S3_BUCKET }}/plugins/
+    
+    - name: Update Airflow connections
+      run: |
+        # Update connections via Airflow API (most popular approach)
+        python scripts/update_airflow_connections.py
+
+  # 4. Deploy Databricks Notebooks (Most Popular Pattern)
+  deploy-databricks:
+    needs: [test, infrastructure]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Install Databricks CLI
+      run: pip install databricks-cli
+    
+    - name: Configure Databricks CLI
+      run: |
+        echo "${{ secrets.DATABRICKS_TOKEN }}" | databricks configure --token --host ${{ env.DATABRICKS_HOST }}
+    
+    - name: Deploy notebooks
+      run: |
+        # Most popular pattern: workspace import
+        databricks workspace import-dir databricks/notebooks/ /credit_risk/ --overwrite
+    
+    - name: Deploy libraries
+      run: |
+        # Install required libraries on clusters
+        databricks libraries install --cluster-id ${{ secrets.DATABRICKS_CLUSTER_ID }} --pypi-package great-expectations
+        databricks libraries install --cluster-id ${{ secrets.DATABRICKS_CLUSTER_ID }} --pypi-package mlflow
+
+  # 5. Deploy dbt Models (Most Popular Analytics Deployment)
+  deploy-dbt:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+    
+    - name: Install dbt
+      run: pip install dbt-snowflake==1.7.1
+    
+    - name: Setup dbt profiles
+      run: |
+        mkdir -p ~/.dbt
+        echo "${{ secrets.DBT_PROFILES_YML }}" > ~/.dbt/profiles.yml
+    
+    - name: dbt deps
+      run: |
+        cd dbt/
+        dbt deps
+    
+    - name: dbt run (production)
+      run: |
+        cd dbt/
+        dbt run --target prod
+    
+    - name: dbt test (data quality)
+      run: |
+        cd dbt/
+        dbt test --target prod
+    
+    - name: Generate dbt docs
+      run: |
+        cd dbt/
+        dbt docs generate --target prod
+        aws s3 sync target/ s3://${{ secrets.DBT_DOCS_BUCKET }}/
+
+  # 6. Integration Tests (Most Popular Pattern)
+  integration-tests:
+    needs: [deploy-airflow, deploy-databricks, deploy-dbt]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Run integration tests
+      run: |
+        python tests/test_pipeline_integration.py
+    
+    - name: Validate data quality
+      run: |
+        python tests/test_end_to_end_data_quality.py
+
+  # 7. Monitoring Setup (DataDog - Most Popular)
+  deploy-monitoring:
+    needs: integration-tests
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Deploy DataDog dashboards
+      run: |
+        pip install datadog
+        python monitoring/deploy_datadog_dashboards.py
+    
+    - name: Setup alerts
+      run: |
+        python monitoring/setup_alerts.py
+
+  # 8. Notify deployment completion (Slack - Most Popular)
+  notify:
+    needs: [deploy-monitoring]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+    - name: Notify Slack
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        channel: '#data-engineering'
+        webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+        message: |
+          Financial Data Pipeline Deployment: ${{ job.status }}
+          Branch: ${{ github.ref }}
+          Commit: ${{ github.sha }}
